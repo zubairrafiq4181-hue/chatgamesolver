@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "id": "chatgamesolver",
+  "version": "${version}",
+  "name": "ChatGame Solver",
+  "description": "Ultra-fast client-side Minecraft chat game solver with sub-0.20ms local solve latency, O(1) anagram lookup, custom regex rules, and configurable auto-send.",
+  "authors": [
+    "ChatGameSolver"
+  ],
+  "license": "MIT",
+  "environment": "client",
+  "entrypoints": {
+    "client": [
+      "com.chatgamesolver.ChatGameSolverClient"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=0.18.0",
+    "minecraft": "~1.21.11",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}
