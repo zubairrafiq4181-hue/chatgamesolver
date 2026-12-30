@@ -97,6 +97,49 @@ class ChatGameSolverTest {
     }
 
     @Test
+    void avoidsFalseMatchesFromScreenshotAndHandlesMultiWord() {
+        // Must NEVER fire on win notices, reward notices, answer reveals, cooldown warnings, or self messages
+        assertNull(solver.solve("KaruTozZz won the Unreverse in 3.80s!"));
+        assertNull(solver.solve("CHATGAMES ▸ You earned 120 Coins for unreversing in 3.80s!"));
+        assertNull(solver.solve("Answer: diamond helmet"));
+        assertNull(solver.solve("CHAT → Please wait 2.80s to send another message!"));
+        assertNull(solver.solve("[CGS] Sent [Reverse]: ni in 0.049 ms (48.8 µs)"));
+
+        // Must NEVER reverse stopword "in" when prompt says "Unreverse in chat:" or "Unreverse in 15s!"
+        assertNull(solver.solve("CHATGAMES Unreverse in 15s!"));
+        assertNull(solver.solve("First to unreverse in chat wins!"));
+
+        // Multi-word Unreverse via delimiter
+        SolveResult delim = solver.solve("CHATGAMES ▸ Unreverse: temleh dnomaid");
+        assertNotNull(delim);
+        assertEquals(GameType.REVERSE, delim.type());
+        assertEquals("diamond helmet", delim.answer());
+
+        // Multi-word Unreverse with "in chat:" prefix
+        SolveResult inChat = solver.solve("First to unreverse in chat: temleh dnomaid");
+        assertNotNull(inChat);
+        assertEquals(GameType.REVERSE, inChat.type());
+        assertEquals("diamond helmet", inChat.answer());
+
+        // Multi-line Unreverse
+        SolveResult multiLine = solver.solve("CHATGAMES\nUnreverse the word below!\ntemleh dnomaid");
+        assertNotNull(multiLine);
+        assertEquals(GameType.REVERSE, multiLine.type());
+        assertEquals("diamond helmet", multiLine.answer());
+
+        // Split-packet header hint + payload
+        assertEquals(GameType.REVERSE, solver.detectHeaderOnlyGameType("Unreverse the word in chat!"));
+        SolveResult hinted = solver.solveWithHint("temleh dnomaid", GameType.REVERSE);
+        assertNotNull(hinted);
+        assertEquals("diamond helmet", hinted.answer());
+
+        // Multi-word Unscramble with newly added "diamond helmet"
+        SolveResult unscr = solver.solve("Unscramble: dnmoiad htleme");
+        assertNotNull(unscr);
+        assertEquals("diamond helmet", unscr.answer());
+    }
+
+    @Test
     void ignoresNormalChatMessages() {
         assertNull(solver.solve("<Steve> hey does anyone have diamonds?"));
         assertNull(solver.solve("Server restart on 2026-12-29 at 18:00"));

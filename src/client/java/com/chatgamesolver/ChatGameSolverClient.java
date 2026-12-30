@@ -2,7 +2,9 @@ package com.chatgamesolver;
 
 import com.chatgamesolver.config.SolverConfig;
 import com.chatgamesolver.solver.ChatGameSolver;
+import com.chatgamesolver.solver.GameType;
 import com.chatgamesolver.solver.SolveResult;
+import com.chatgamesolver.solver.TextUtils;
 import com.chatgamesolver.solver.TriviaStore;
 import com.chatgamesolver.solver.WordDictionary;
 import com.mojang.brigadier.arguments.StringArgumentType;
@@ -20,7 +22,13 @@ import net.minecraft.network.chat.Style;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.time.LocalTime;
+import java.time.format.DateTimeFormatter;
 import java.util.Locale;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -29,6 +37,8 @@ import java.util.concurrent.TimeUnit;
 public final class ChatGameSolverClient implements ClientModInitializer {
     public static final String MOD_ID = "chatgamesolver";
     private static final Logger LOGGER = LoggerFactory.getLogger(MOD_ID);
+    private static final long PENDING_WINDOW_MS = 2500L;
+    private static final DateTimeFormatter TIME_FMT = DateTimeFormatter.ofPattern("HH:mm:ss.SSS");
 
     private static final ScheduledExecutorService DELAY_EXECUTOR =
             Executors.newSingleThreadScheduledExecutor(r -> {
@@ -41,6 +51,7 @@ public final class ChatGameSolverClient implements ClientModInitializer {
     private Path configFile;
     private Path extraWordsFile;
     private Path extraTriviaFile;
+    private Path gameLogFile;
 
     private volatile SolverConfig config;
     private volatile ChatGameSolver solver;
@@ -50,23 +61,26 @@ public final class ChatGameSolverClient implements ClientModInitializer {
     private volatile String lastAnswer = "";
     private volatile long lastSentMillis = 0L;
 
+    // Tracks header-only game messages (when servers split the prompt across 2 chat packets)
+    private volatile GameType pendingGameType = null;
+    private volatile long pendingExpiresAt = 0L;
+
     @Override
     public void onInitializeClient() {
         configDir = FabricLoader.getInstance().getConfigDir().resolve(MOD_ID);
         configFile = configDir.resolve("config.json");
         extraWordsFile = configDir.resolve("words.txt");
         extraTriviaFile = configDir.resolve("trivia.json");
+        gameLogFile = configDir.resolve("last_games.log");
 
         reload();
 
-        // Server / plugin messages (almost all chat-game plugins use game/system messages)
         ClientReceiveMessageEvents.GAME.register((message, overlay) -> {
             if (!overlay) {
                 handleIncomingMessage(message);
             }
         });
 
-        // Optional: also listen to player-sent chat messages when enabled in config
         ClientReceiveMessageEvents.CHAT.register((message, signedMessage, sender, params, receptionTimestamp) -> {
             SolverConfig cfg = config;
             if (cfg != null && cfg.listenChatMessages) {
@@ -75,7 +89,7 @@ public final class ChatGameSolverClient implements ClientModInitializer {
         });
 
         registerCommands();
-        LOGGER.info("ChatGame Solver initialized ({} words, {} trivia entries, JIT warmed).",
+        LOGGER.info("ChatGame Solver v1.0.1 initialized ({} words, {} trivia entries, JIT warmed).",
                 dictionarySize, triviaSize);
     }
 
@@ -90,6 +104,8 @@ public final class ChatGameSolverClient implements ClientModInitializer {
         this.solver = newSolver;
         this.dictionarySize = dict.size();
         this.triviaSize = trivia.size();
+        this.pendingGameType = null;
+        this.pendingExpiresAt = 0L;
     }
 
     private void handleIncomingMessage(Component message) {
@@ -99,27 +115,75 @@ public final class ChatGameSolverClient implements ClientModInitializer {
             return;
         }
 
-        // Fast path: solve visible message text
         String text = message.getString();
-        SolveResult result = activeSolver.solve(text);
+        String lower = TextUtils.toLowerAscii(TextUtils.stripFormatting(text).trim());
 
-        // Fallback: some plugins hide the scrambled/reaction word inside a hover tooltip
-        if (result == null) {
-            String hoverText = extractFirstHoverText(message);
-            if (hoverText != null && !hoverText.isEmpty()) {
-                result = activeSolver.solve(text + " \"" + hoverText + "\"");
-                if (result == null) {
-                    result = activeSolver.solve(hoverText);
-                }
+        // Never respond to our own messages, win/answer notices, rewards, or cooldown warnings
+        if (ChatGameSolver.isNonPromptMessage(lower)) {
+            if (lower.contains("won the ") || lower.contains("answer:") || lower.contains("no one ") || lower.contains("time's up")) {
+                pendingGameType = null;
+                pendingExpiresAt = 0L;
             }
-        }
-
-        if (result == null) {
             return;
         }
 
-        String answer = result.answer();
+        String hoverText = extractFirstHoverText(message);
+        GameType headerHint = activeSolver.detectHeaderOnlyGameType(text);
+        SolveResult result = null;
+
+        // 1. If the message explicitly says "hover" and has a hover tooltip, solve the hover payload first
+        if (hoverText != null && !hoverText.isEmpty() && headerHint != null) {
+            result = activeSolver.solveWithHint(hoverText, headerHint);
+        }
+
+        // 2. Normal single-message solve (handles quotes, delimiter tails, multi-line, math, trivia, etc.)
+        if (result == null) {
+            result = activeSolver.solve(text);
+        }
+
+        // 3. Fallback: try hover tooltip with full context if normal solve returned null
+        if (result == null && hoverText != null && !hoverText.isEmpty()) {
+            if (headerHint != null) {
+                result = activeSolver.solveWithHint(hoverText, headerHint);
+            }
+            if (result == null) {
+                result = activeSolver.solve(text + " \"" + hoverText + "\"");
+            }
+            if (result == null) {
+                result = activeSolver.solve(hoverText);
+            }
+        }
+
+        // 4. Split-packet fallback: previous packet announced the game type, this packet holds the payload
         long now = System.currentTimeMillis();
+        if (result == null && pendingGameType != null && now <= pendingExpiresAt) {
+            GameType hint = pendingGameType;
+            result = activeSolver.solveWithHint(text, hint);
+            if (result == null && hoverText != null && !hoverText.isEmpty()) {
+                result = activeSolver.solveWithHint(hoverText, hint);
+            }
+            if (result != null) {
+                pendingGameType = null;
+                pendingExpiresAt = 0L;
+            }
+        }
+
+        // 5. Remember header-only game messages for split-packet games
+        if (result == null) {
+            if (headerHint != null) {
+                pendingGameType = headerHint;
+                pendingExpiresAt = now + PENDING_WINDOW_MS;
+            }
+            if (headerHint != null || lower.contains("chatgames")) {
+                logGameMessage("UNMATCHED", text, hoverText, null);
+            }
+            return;
+        }
+
+        pendingGameType = null;
+        pendingExpiresAt = 0L;
+
+        String answer = result.answer();
         if (answer.equalsIgnoreCase(lastAnswer) && (now - lastSentMillis) < cfg.cooldownMs) {
             return;
         }
@@ -129,6 +193,8 @@ public final class ChatGameSolverClient implements ClientModInitializer {
         if (cfg.autoSend) {
             dispatchChat(answer, cfg.extraDelayMs);
         }
+
+        logGameMessage("MATCHED", text, hoverText, result);
 
         if (cfg.debugTiming) {
             String timing = String.format(Locale.ROOT, "%.3f ms (%.1f µs)",
@@ -140,6 +206,27 @@ public final class ChatGameSolverClient implements ClientModInitializer {
                             .withStyle(ChatFormatting.GRAY))
                     .append(Component.literal(answer).withStyle(ChatFormatting.GREEN))
                     .append(Component.literal(" in " + timing).withStyle(ChatFormatting.DARK_GRAY)));
+        }
+    }
+
+    private void logGameMessage(String status, String text, String hoverText, SolveResult result) {
+        try {
+            Files.createDirectories(configDir);
+            StringBuilder line = new StringBuilder();
+            line.append('[').append(LocalTime.now().format(TIME_FMT)).append("] ")
+                    .append(status).append(" | text=").append(text.replace('\n', '⏎'));
+            if (hoverText != null && !hoverText.isEmpty()) {
+                line.append(" | hover=").append(hoverText.replace('\n', '⏎'));
+            }
+            if (result != null) {
+                line.append(" | type=").append(result.type().name())
+                        .append(" | answer=").append(result.answer())
+                        .append(" | us=").append(String.format(Locale.ROOT, "%.1f", result.elapsedMicros()));
+            }
+            line.append('\n');
+            Files.writeString(gameLogFile, line.toString(), StandardCharsets.UTF_8,
+                    StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+        } catch (IOException ignored) {
         }
     }
 
@@ -261,7 +348,7 @@ public final class ChatGameSolverClient implements ClientModInitializer {
 
     private void sendStatus() {
         notifyClient(prefix().append(Component.literal(String.format(
-                "Enabled=%s, AutoSend=%s, Delay=%dms, Cooldown=%dms, Words=%d, Trivia=%d, CustomRules=%d",
+                "v1.0.1 Enabled=%s, AutoSend=%s, Delay=%dms, Cooldown=%dms, Words=%d, Trivia=%d, CustomRules=%d",
                 config.enabled, config.autoSend, config.extraDelayMs, config.cooldownMs,
                 dictionarySize, triviaSize, config.customRules.size()))
                 .withStyle(ChatFormatting.GRAY)));
